@@ -1,0 +1,33 @@
+name: Windows release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet run --project Test -c Release
+      - run: dotnet publish App -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:DebugType=None -o out
+      - name: Check window startup
+        shell: pwsh
+        run: |
+          $app = Start-Process ./out/BetterAudio.exe -PassThru
+          try {
+            if (!$app.WaitForInputIdle(30000)) { throw "Window timeout" }
+            $app.Refresh()
+            if ($app.MainWindowTitle -ne "BetterAudio") { throw "Unexpected window" }
+          } finally {
+            if (!$app.HasExited) { $app.Kill() }
+          }
+      - name: Publish executable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$env:GITHUB_REF_NAME" out/BetterAudio.exe --verify-tag --title "BetterAudio $env:GITHUB_REF_NAME · Windows x64" --notes-file RELEASE.md
