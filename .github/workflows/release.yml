@@ -8,7 +8,7 @@ jobs:
   publish:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - uses: actions/setup-dotnet@v5
@@ -21,9 +21,13 @@ jobs:
         run: |
           $app = Start-Process ./out/BetterAudio.exe -PassThru
           try {
-            if (!$app.WaitForInputIdle(30000)) { throw "Window timeout" }
-            $app.Refresh()
-            if ($app.MainWindowTitle -ne "BetterAudio") { throw "Unexpected window" }
+            for ($i=0; $i -lt 120; $i++) {
+              Start-Sleep -Milliseconds 250
+              $app.Refresh()
+              if ($app.HasExited) { throw "Early exit $($app.ExitCode)" }
+              if ($app.MainWindowTitle -eq "BetterAudio" -and $app.Responding) { break }
+            }
+            if ($app.MainWindowTitle -ne "BetterAudio" -or !$app.Responding) { throw "Window timeout: $($app.MainWindowTitle)" }
           } finally {
             if (!$app.HasExited) { $app.Kill() }
           }
