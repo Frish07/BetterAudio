@@ -20,30 +20,78 @@ static class Engine
         return Math.Clamp(sum, 0, 1);
     }
 
-    // Compare 4 ms bursts with the local level on both sides.
+    // Separate the upper band with a forward/backward low pass. Only the
+    // residual is ducked, leaving voicing underneath a click intact.
     static void SuppressBursts(float[] x, float strength, int rate)
     {
-        int step = Math.Max(1, rate / 250);
-        var level = new float[(x.Length + step - 1) / step];
-        for (int i = 0; i < x.Length; i++) level[i / step] += x[i] * x[i];
-        var gains = new float[level.Length];
-        for (int i = 0; i < level.Length; i++)
+        if (x.Length == 0) return;
+        int step = Math.Max(1, rate / 500);
+        var bass = new float[x.Length];
+        float a = 1 - MathF.Exp(-2 * MathF.PI * 1150 / rate);
+        float state = x[0];
+        for (int i = 0; i < x.Length; i++) bass[i] = state += a * (x[i] - state);
+        for (int i = x.Length - 1; i >= 0; i--) bass[i] = state += a * (bass[i] - state);
+        var energy = new float[(x.Length + step - 1) / step];
+        for (int i = 0; i < x.Length; i++)
         {
-            float left = 0, right = 0;
-            for (int j = 4; j <= 14; j++)
-            {
-                left += level[Math.Max(0, i - j)];
-                right += level[Math.Min(level.Length - 1, i + j)];
-            }
-            float local = Math.Max(left, right) / 11 + .0001f;
-            gains[i] = 1 - strength * (1 - Math.Clamp(MathF.Sqrt(15 * local / (level[i] + 1e-10f)), .04f, 1));
+            float high = x[i] - bass[i];
+            energy[i / step] += high * high / step;
         }
+        var duck = new float[energy.Length];
+        for (int b = 0; b < energy.Length; b++)
+        {
+            float before = 0, after = 0;
+            // A consonant that continues into the next 14–32 ms is less
+            // likely to be an isolated mechanical transient.
+            for (int j = 7; j <= 16; j++)
+            {
+                before += energy[Math.Max(0, b - j)];
+                after += energy[Math.Min(energy.Length - 1, b + j)];
+            }
+            float local = Math.Max(before, after) * .1f + 1e-7f;
+            float amount = 1 - MathF.Sqrt(5 * local / (energy[b] + 1e-12f));
+            if (amount <= 0) continue;
+            for (int j = -1; j <= 4; j++)
+            {
+                int index = b + j;
+                if ((uint)index >= duck.Length) continue;
+                float weight = j < 0 ? .65f : 1 - .18f * j;
+                duck[index] = Math.Max(duck[index], weight * amount);
+            }
+        }
+        float depth = strength * (1.55f - .55f * strength);
         for (int i = 0; i < x.Length; i++)
         {
             int b = i / step;
-            float edge = gains[Math.Clamp(b + (i % step < step / 2 ? -1 : 1), 0, gains.Length - 1)];
-            x[i] *= gains[b] + Math.Min(0, edge - gains[b]) * Math.Abs(2f * (i % step) / step - 1);
+            float offset = (i % step) / (float)step - .5f;
+            float adjacent = duck[Math.Clamp(b + Math.Sign(offset), 0, duck.Length - 1)];
+            float amount = duck[b] + Math.Abs(offset) * (adjacent - duck[b]);
+            x[i] -= depth * amount * (x[i] - bass[i]);
         }
+    }
+
+    // Dynamic low shelf for air blasts and high shelf for sharp frication.
+    // Avoid following tiny fluctuations in quiet passages.
+    static (float pop, float hiss) DetectBands(float[] m, float[] previous, float[] next, int rate)
+    {
+        float low = 0, mid = 0, high = 0, left = 0, right = 0;
+        for (int k = 0; k < Bands; k++)
+        {
+            float hz = k * (float)rate / N, power = m[k] * m[k];
+            if (hz < 85)
+            {
+                low += power;
+                left += previous[k] * previous[k];
+                right += next[k] * next[k];
+            }
+            else if (hz < 3700) mid += power;
+            else if (hz < 11000) high += power;
+        }
+        float pop = Math.Clamp((low / (mid + high + .000015f) - .8f) * .65f, 0, 1);
+        // A sustained low fundamental should not trigger the pop filter.
+        pop *= Math.Clamp(1 - 2 * Math.Max(left, right) / (low + 1e-10f), 0, 1);
+        float hiss = Math.Clamp((high / (mid + low + .00008f) - .55f) * .6f, 0, 1);
+        return (pop, hiss);
     }
 
     public static float[] Clean(float[] input, float strength, int rate = Rate)
@@ -77,12 +125,19 @@ static class Engine
         }
         var tail = new float[Bands];
         var smooth = new float[Bands];
+        float pop = 0, hiss = 0;
+        float release = 1 - MathF.Exp(-Hop / (rate * .022f));
         Span<float> f = stackalloc float[7];
         for (int t = 0; t < count; t++)
         {
             var frame = spectra[t];
             var m = mag[t];
             float mean = m.Average();
+            int context = delay * 2;
+            var detected = DetectBands(m, mag[Math.Max(0, t - context)], mag[Math.Min(count - 1, t + context)], rate);
+            pop += (detected.pop - pop) * (detected.pop > pop ? .85f : release);
+            hiss += (detected.hiss - hiss) * (detected.hiss > hiss ? .75f : release);
+
             for (int k = 0; k < Bands; k++)
             {
                 float x = m[k];
@@ -118,6 +173,10 @@ static class Engine
                 float alpha = target < smooth[k] ? .92f : .32f;
                 smooth[k] = t == 0 ? target : smooth[k] + alpha * (target - smooth[k]);
                 float gain = 1 - strength * smooth[k];
+                float hz = k * (float)rate / N;
+                float lowShelf = Math.Clamp((160 - hz) / 90, 0, 1);
+                float highShelf = Math.Clamp((hz - 2800) / 1700, 0, 1);
+                gain *= 1 - strength * (.94f * pop * lowShelf + .46f * hiss * highShelf);
                 frame[k].X *= gain;
                 frame[k].Y *= gain;
                 if (k > 0 && k < N / 2) frame[N - k] = new Complex { X = frame[k].X, Y = -frame[k].Y };

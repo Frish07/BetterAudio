@@ -26,6 +26,7 @@ sealed class Studio : Form
     public Studio()
     {
         Text = "BetterAudio";
+        Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         BackColor = Ink;
         ForeColor = Color.White;
         Font = new Font("Segoe UI", 10);

@@ -62,3 +62,42 @@ foreach (float strength in new[] { 0f, .6f })
     }
     finally { File.Delete(file); }
 }
+
+// Compare transient residuals against the same voice processed without the event.
+foreach (int rate in new[] { 32000, 48000 })
+{
+    foreach (string kind in new[] { "pop", "sibilance", "mouse", "keyboard" })
+    {
+        var voice = new float[rate];
+        var mix = new float[rate];
+        var random = new Random(31);
+        for (int i = 0; i < rate; i++)
+        {
+            double t = (i - rate / 2) / (double)rate;
+            double Tone(double hz) => Math.Sin(2 * Math.PI * hz * t);
+            voice[i] = (float)(.055 * Tone(190) + .028 * Tone(380) + .018 * Tone(760));
+            double noise = 2 * random.NextDouble() - 1;
+            double eventSample = t < 0 ? 0 : kind switch
+            {
+                "pop" when t < .09 => .36 * Tone(47) * Math.Sin(Math.PI * t / .09),
+                "sibilance" when t < .065 => .10 * (Tone(5800) + Tone(7300) + Tone(4600)) * Math.Sin(Math.PI * t / .065),
+                "mouse" => .24 * noise * Math.Exp(-t / .0013),
+                "keyboard" => (.12 * Tone(2400) + .07 * Tone(4100) + .07 * noise) * Math.Exp(-t / .007),
+                _ => 0
+            };
+            mix[i] = voice[i] + (float)eventSample;
+        }
+        var reference = Engine.Clean((float[])voice.Clone(), .6f, rate);
+        var processed = Engine.Clean((float[])mix.Clone(), .6f, rate);
+        double Error(float[] a, float[] b) => a.Zip(b, (v, w) => (v - w) * (v - w)).Sum();
+        double change = 10 * Math.Log10(Error(processed, reference) / Error(mix, voice));
+        Console.WriteLine($"{rate} {kind} residual {change:F2} dB");
+        double limit = kind switch { "pop" => -5, "sibilance" => -1.5, _ => -4 };
+        if (!double.IsFinite(change) || change > limit || (kind == "sibilance" && change < -4)) throw new Exception(kind);
+    }
+}
+var deep = Enumerable.Range(0, r).Select(i => (float)(.15 * Math.Sin(2 * Math.PI * 74 * i / r))).ToArray();
+var lowVoice = Engine.Clean((float[])deep.Clone(), .6f);
+var lowLevel = 10 * Math.Log10(lowVoice.Sum(x => x * x) / deep.Sum(x => x * x));
+Console.WriteLine($"Low voice {lowLevel:F2} dB");
+if (!double.IsFinite(lowLevel) || lowLevel < -1.5) throw new Exception("Low voice");
