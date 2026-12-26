@@ -21,9 +21,9 @@ static class Engine
     }
 
     // Compare 4 ms bursts with the local level on both sides.
-    static void SuppressBursts(float[] x, float strength)
+    static void SuppressBursts(float[] x, float strength, int rate)
     {
-        const int step = 128;
+        int step = Math.Max(1, rate / 250);
         var level = new float[(x.Length + step - 1) / step];
         for (int i = 0; i < x.Length; i++) level[i / step] += x[i] * x[i];
         var gains = new float[level.Length];
@@ -36,19 +36,22 @@ static class Engine
                 right += level[Math.Min(level.Length - 1, i + j)];
             }
             float local = Math.Max(left, right) / 11 + .0001f;
-            gains[i] = 1 - strength * (1 - Math.Clamp(MathF.Sqrt(5 * local / (level[i] + 1e-10f)), .04f, 1));
+            gains[i] = 1 - strength * (1 - Math.Clamp(MathF.Sqrt(15 * local / (level[i] + 1e-10f)), .04f, 1));
         }
         for (int i = 0; i < x.Length; i++)
         {
             int b = i / step;
-            float edge = gains[Math.Clamp(b + (i % step < 64 ? -1 : 1), 0, gains.Length - 1)];
-            x[i] *= gains[b] + Math.Min(0, edge - gains[b]) * Math.Abs(i % step - 64) / 64;
+            float edge = gains[Math.Clamp(b + (i % step < step / 2 ? -1 : 1), 0, gains.Length - 1)];
+            x[i] *= gains[b] + Math.Min(0, edge - gains[b]) * Math.Abs(2f * (i % step) / step - 1);
         }
     }
 
-    public static float[] Clean(float[] input, float strength)
+    public static float[] Clean(float[] input, float strength, int rate = Rate)
     {
-        SuppressBursts(input, strength);
+        SuppressBursts(input, strength, rate);
+        float memory = MathF.Exp(-Hop / (.096f * rate));
+        int delay = Math.Max(1, (int)Math.Round(.04 * rate / Hop));
+        int near = Math.Max(1, (int)Math.Round(.016 * rate / Hop));
         int count = (input.Length + Hop - 1) / Hop + 3;
         var spectra = new Complex[count][];
         var mag = new float[count][];
@@ -83,23 +86,38 @@ static class Engine
             for (int k = 0; k < Bands; k++)
             {
                 float x = m[k];
-                tail[k] = .92f * tail[k] + .08f * mag[Math.Max(0, t - 5)][k];
+                tail[k] = memory * tail[k] + (1 - memory) * mag[Math.Max(0, t - delay)][k];
                 f[0] = Ratio(x, floor[k]);
                 f[1] = Ratio(x, tail[k]);
-                f[2] = Ratio(x, mag[Math.Max(0, t - 2)][k]);
-                f[3] = Ratio(x, mag[Math.Min(count - 1, t + 2)][k]);
+                f[2] = Ratio(x, mag[Math.Max(0, t - near)][k]);
+                f[3] = Ratio(x, mag[Math.Min(count - 1, t + near)][k]);
                 f[4] = Ratio(x, (m[Math.Max(k - 1, 0)] + m[Math.Min(k + 1, 512)]) * .5f);
                 f[5] = Ratio(x, mean);
-                f[6] = k / 512f;
+                f[6] = Math.Min(1, k * (float)rate / (N * 16000));
                 float speech = Predict(f);
-                // Keep persistent voiced harmonics even if the noise estimate is high.
-                if (k > 2 && k < 510 && x > 4 * (m[k - 2] + m[k + 2])) speech = Math.Max(.85f, speech);
-                float decay = Math.Clamp(x / (tail[k] + 1e-10f), .42f, 1);
-                float target = (.09f + .91f * speech) * MathF.Sqrt(decay);
-                smooth[k] = t == 0 ? target : .55f * target + .45f * smooth[k];
-                float hz = k * 31.25f;
-                float eq = hz * hz / (hz * hz + 65 * 65) * (1 + .14f * MathF.Exp(-MathF.Pow((hz - 3100) / 1550, 2)));
-                float gain = 1 + strength * (eq * smooth[k] - 1);
+                // Require evidence of noise across adjacent bins. A strong harmonic
+                // also protects its weaker neighbours from isolated spectral holes.
+                float energy = 0, noise = 0;
+                for (int j = Math.Max(0, k - 2); j <= Math.Min(Bands - 1, k + 2); j++)
+                {
+                    energy += m[j] * m[j];
+                    noise += floor[j] * floor[j];
+                }
+                // The 20th percentile of Rayleigh magnitude squared is ~0.223 of mean power.
+                float fraction = Math.Clamp(4.48f * noise / (energy + 1e-20f), 0, 1);
+                float attenuation = fraction * (.88f - .46f * speech);
+                for (int peak = Math.Max(2, k - 1); peak <= Math.Min(Bands - 3, k + 1); peak++)
+                    if (m[peak] > 3 * (m[peak - 2] + m[peak + 2]))
+                    {
+                        attenuation *= .1f;
+                        break;
+                    }
+                float decay = Math.Clamp(1 - 2 * x / (tail[k] + 1e-10f), 0, 1);
+                float target = Math.Max(attenuation, strength * .57f * decay);
+                // Open quickly on speech onset. Close more slowly to avoid flutter.
+                float alpha = target < smooth[k] ? .92f : .32f;
+                smooth[k] = t == 0 ? target : smooth[k] + alpha * (target - smooth[k]);
+                float gain = 1 - strength * smooth[k];
                 frame[k].X *= gain;
                 frame[k].Y *= gain;
                 if (k > 0 && k < N / 2) frame[N - k] = new Complex { X = frame[k].X, Y = -frame[k].Y };
@@ -113,15 +131,4 @@ static class Engine
         return result;
     }
 
-    public sealed class Compressor
-    {
-        float envelope;
-        public float Process(float sample)
-        {
-            float a = Math.Abs(sample);
-            envelope += (a - envelope) * (a > envelope ? .008f : .00025f);
-            float gain = 1.65f * MathF.Pow(.12f / Math.Max(.12f, envelope), .55f);
-            return .97f * MathF.Tanh(sample * gain);
-        }
-    }
 }

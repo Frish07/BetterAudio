@@ -1,16 +1,14 @@
 using NAudio.Wave;
-using NAudio.Wave.SampleProviders;
+
 
 static class Render
 {
     public static void Write(ISampleProvider source, string path, float strength, Action<long> progress, CancellationToken cancel)
     {
-        if (source.WaveFormat.Channels == 2) source = new StereoToMonoSampleProvider(source);
-        if (source.WaveFormat.Channels != 1) throw new Exception("Поддерживаются только моно и стерео.");
-        const int rate = Engine.Rate, size = rate * 8, fade = 8192;
-        if (source.WaveFormat.SampleRate != rate) source = new WdlResamplingSampleProvider(source, rate);
-        using var writer = new WaveFileWriter(path, new WaveFormat(rate, 16, 1));
-        var compressor = new Engine.Compressor();
+        int channels = source.WaveFormat.Channels, rate = source.WaveFormat.SampleRate;
+        if (channels is not (1 or 2)) throw new Exception("Поддерживаются только моно и стерео.");
+        int size = rate * 8 * channels, fade = Math.Min(8192, rate / 4) * channels;
+        using var writer = new WaveFileWriter(path, new WaveFormat(rate, 24, channels));
         var buffer = new float[size];
         var previous = new float[fade];
         long written = 0;
@@ -25,16 +23,25 @@ static class Render
                 n += read;
             }
             if (n == 0) throw new Exception("В файле нет звука.");
-            var samples = buffer[..n];
-            for (int i = 0; i < n; i++)
-                if (!float.IsFinite(samples[i])) samples[i] = 0;
-            var clean = Engine.Clean(samples, strength);
+            var clean = new float[n];
+            for (int c = 0; c < channels; c++)
+            {
+                cancel.ThrowIfCancellationRequested();
+                var samples = new float[n / channels];
+                for (int i = 0; i < samples.Length; i++)
+                {
+                    float sample = buffer[i * channels + c];
+                    samples[i] = float.IsFinite(sample) ? sample : 0;
+                }
+                if (strength > 0) samples = Engine.Clean(samples, strength, rate);
+                for (int i = 0; i < samples.Length; i++) clean[i * channels + c] = samples[i];
+            }
             if (written > 0)
                 for (int i = 0; i < fade; i++) clean[i] = previous[i] + (clean[i] - previous[i]) * i / fade;
             int emit = n == size ? n - fade : n;
-            for (int i = 0; i < emit; i++) clean[i] = compressor.Process(clean[i]);
+            for (int i = 0; i < emit; i++) clean[i] = Math.Clamp(clean[i], -1f, 1f);
             writer.WriteSamples(clean, 0, emit);
-            written += emit;
+            written += emit / channels;
             progress(written);
             if (n < size) break;
             Array.Copy(clean, emit, previous, 0, fade);

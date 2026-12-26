@@ -16,7 +16,7 @@ sealed class Studio : Form
         PanelColor = Color.FromArgb(36, 45, 61), Muted = Color.FromArgb(180, 195, 216);
     readonly Button pick, run, before, after, stop;
     readonly Label file, status, amount;
-    readonly TrackBar slider = new() { Minimum = 10, Maximum = 100, Value = 85, TickStyle = TickStyle.None };
+    readonly TrackBar slider = new() { Minimum = 0, Maximum = 100, Value = 60, TickStyle = TickStyle.None };
     readonly ProgressBar bar = new();
     string input = "", output = "";
     CancellationTokenSource? job;
@@ -74,12 +74,12 @@ sealed class Studio : Form
         file = Caption("Перетащите аудиофайл в окно", 213, 121, 405, 46, 11, Color.White);
         Caption("WAV  /  MP3  /  M4A  /  FLAC", 32, 171, 580, 26, 9, Muted);
         Caption("Интенсивность очистки", 32, 215, 390, 30, 11, Color.White, true);
-        amount = Caption("85 %", 560, 215, 70, 30, 11, Mint, true);
+        amount = Caption("60 %", 560, 215, 70, 30, 11, Mint, true);
         slider.SetBounds(23, 254, 606, 38);
         Controls.Add(slider);
         slider.ValueChanged += (_, _) => amount.Text = slider.Value + " %";
         run = ActionButton("Очистить и сохранить WAV", 32, 301, 315, true);
-        Caption("32 кГц    /    16 бит    /    моно", 370, 303, 250, 40, 10, Muted);
+        Caption("WAV   •   24 бита", 370, 303, 250, 40, 10, Muted);
         bar.SetBounds(32, 364, 586, 6);
         Controls.Add(bar);
         status = Caption("Выберите запись голоса", 32, 374, 588, 33, 10, Muted);
@@ -159,7 +159,7 @@ sealed class Studio : Form
             await Task.Run(() =>
             {
                 using var audio = new AudioFileReader(input);
-                double samples = Math.Max(1, audio.TotalTime.TotalSeconds * Engine.Rate);
+                double samples = Math.Max(1, audio.TotalTime.TotalSeconds * audio.WaveFormat.SampleRate);
                 Render.Write(audio, temp, strength, n => progress.Report((int)Math.Min(99, 100 * n / samples)), token);
             });
             token.ThrowIfCancellationRequested();

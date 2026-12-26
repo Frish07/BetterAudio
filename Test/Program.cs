@@ -31,6 +31,34 @@ try
     Render.Write(raw.ToSampleProvider(), tmp, 1, _ => { }, default);
     using var wave = new WaveFileReader(tmp);
     Console.WriteLine(wave.TotalTime);
-    if (Math.Abs(wave.TotalTime.TotalSeconds - 9) > .002 || wave.WaveFormat.Channels != 1 || wave.WaveFormat.SampleRate != r) throw new Exception("render");
+    if (Math.Abs(wave.TotalTime.TotalSeconds - 9) > .002 || wave.WaveFormat.Channels != 2 || wave.WaveFormat.SampleRate != 44100 || wave.WaveFormat.BitsPerSample != 24) throw new Exception("render");
 }
 finally { File.Delete(tmp); }
+
+// A sustained vowel-like harmonic stack should not become the noise floor.
+var held = Enumerable.Range(0, 48000).Select(i => (float)(.22 * Math.Sin(2 * Math.PI * 180 * i / 48000) + .09 * Math.Sin(2 * Math.PI * 360 * i / 48000))).ToArray();
+var preserved = Engine.Clean((float[])held.Clone(), .6f, 48000);
+double level = 10 * Math.Log10(preserved.Sum(v => v * v) / held.Sum(v => v * v));
+Console.WriteLine($"Held tone {level:F2} dB");
+if (!double.IsFinite(level) || Math.Abs(level) > 1) throw new Exception("Sustained signal");
+
+foreach (float strength in new[] { 0f, .6f })
+{
+    var stereo = held.SelectMany(x => new[] { x, -x }).ToArray();
+    var bytes = new byte[stereo.Length * 4];
+    Buffer.BlockCopy(stereo, 0, bytes, 0, bytes.Length);
+    using var raw = new RawSourceWaveStream(new MemoryStream(bytes), WaveFormat.CreateIeeeFloatWaveFormat(48000, 2));
+    var file = Path.GetTempFileName();
+    try
+    {
+        Render.Write(raw.ToSampleProvider(), file, strength, _ => { }, default);
+        using var wav = new WaveFileReader(file);
+        var decoded = new float[stereo.Length];
+        if (wav.ToSampleProvider().Read(decoded, 0, decoded.Length) != decoded.Length) throw new Exception("Length");
+        for (int i = 0; i < decoded.Length; i += 2)
+            if (Math.Abs(decoded[i] + decoded[i + 1]) > 1e-5) throw new Exception("Stereo polarity");
+        if (decoded.Max() < .15f) throw new Exception("Lost stereo signal");
+        if (strength == 0 && decoded.Zip(stereo, (a, b) => Math.Abs(a - b)).Max() > 1e-6) throw new Exception("Bypass");
+    }
+    finally { File.Delete(file); }
+}
