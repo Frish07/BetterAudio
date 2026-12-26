@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+<PropertyGroup>
+<TargetFramework>net10.0</TargetFramework>
+<ImplicitUsings>enable</ImplicitUsings>
+<OutputType>Exe</OutputType>
+</PropertyGroup>
+<ItemGroup><PackageReference Include="NAudio.Core" Version="2.2.1"/></ItemGroup>
+<ItemGroup><Compile Include="../App/Engine.cs;../App/Model.cs;../App/Render.cs"/></ItemGroup>
+</Project>
